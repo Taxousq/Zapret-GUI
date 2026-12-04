@@ -435,7 +435,7 @@ class EnvironmentProblem:
     """Проблема окружения, найденная до запуска тестера.
 
     ``kind``: ``tester`` — нет файла тестера (запуск невозможен);
-    ``winws`` — нет winws.exe в папке запрета (запуск невозможен);
+    ``winws`` — нет движка (winws2.exe/winws.exe) в папке запрета (запуск невозможен);
     ``path`` — предупреждение о пробелах/кириллице в пути (запуск возможен).
     """
 
@@ -479,12 +479,15 @@ def check_environment(
         )
 
     try:
-        if not (zapret_path / "bin" / "winws.exe").is_file():
+        if not any(
+            (zapret_path / "bin" / name).is_file() for name in ("winws2.exe", "winws.exe")
+        ):
             problems.append(
                 EnvironmentProblem(
                     "winws",
-                    f"Не найден winws.exe в папке запрета:\n"
-                    f"{zapret_path / 'bin' / 'winws.exe'}\n\n"
+                    f"Не найден движок обхода в папке запрета:\n"
+                    f"{zapret_path / 'bin'}\n\n"
+                    "Нужен winws2.exe (запрет 2.0) или winws.exe (1.x). "
                     "Укажите папку запрета в разделе «Настройки».",
                 )
             )
@@ -1143,12 +1146,15 @@ class StrategyTester(QObject):
 
 
 def stop_running_winws() -> None:
-    """Гасит оставшиеся winws.exe — так делает и сам тестер в ``finally``."""
+    """Гасит оставшиеся процессы движка — так делает и сам тестер в ``finally``."""
     from core.service_manager import run_command
 
-    code, output = run_command(["taskkill.exe", "/IM", "winws.exe", "/F"], timeout=COMMAND_TIMEOUT)
-    if code == 0:
-        log.info("Процессы winws.exe остановлены после теста.")
+    for name in ("winws2.exe", "winws.exe"):
+        code, output = run_command(
+            ["taskkill.exe", "/IM", name, "/F"], timeout=COMMAND_TIMEOUT
+        )
+        if code == 0:
+            log.info("Процессы %s остановлены после теста.", name)
 
 
 def targets_preview(path: Path | None = None, limit: int = 5) -> list[str]:

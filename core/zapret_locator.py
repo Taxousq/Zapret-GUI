@@ -76,6 +76,10 @@ DOWNLOAD_OK_HINT = (
 #: Файлы и папки, по которым папка опознаётся как запрет.
 SERVICE_BAT = "service.bat"
 WINWS_EXE = Path("bin") / "winws.exe"
+#: Движок zapret 2.0: сборки 2.x запускают ``winws2.exe``, а не ``winws.exe``.
+WINWS2_EXE = Path("bin") / "winws2.exe"
+#: Любой из движков делает папку папкой запрета.
+WINWS_ENGINES: tuple[Path, ...] = (WINWS2_EXE, WINWS_EXE)
 #: Маска стратегий: хотя бы один ``general*.bat`` в корне папки.
 STRATEGY_GLOB = "general*.bat"
 
@@ -220,7 +224,7 @@ def _existence(path: Path) -> dict[str, bool]:
         if not path.is_dir():
             return found
         found["service"] = (path / SERVICE_BAT).is_file()
-        found["winws"] = (path / WINWS_EXE).is_file()
+        found["winws"] = any((path / exe).is_file() for exe in WINWS_ENGINES)
         found["strategy"] = any(
             entry.is_file() for entry in path.glob(STRATEGY_GLOB)
         )
@@ -314,12 +318,12 @@ class ZapretLocator:
 
     @staticmethod
     def _service_exe_path(image_path: str) -> Path | None:
-        """Достаёт путь к ``winws.exe`` из значения ``ImagePath``.
+        """Достаёт путь к движку (``winws.exe``/``winws2.exe``) из ``ImagePath``.
 
         Формат значения не фиксирован: путь может быть в кавычках (обычный
-        случай — ``"D:\\Zapret\\bin\\winws.exe" --wf-tcp=80,443``) или без них,
+        случай — ``"D:\\Zapret\\bin\\winws2.exe" --chdir ...``) или без них,
         а перед ним может стоять команда-обёртка (``cmd.exe /c ...``). Поэтому
-        путь ищется не до первого пробела, а по последнему ``winws.exe``:
+        путь ищется не до первого пробела, а по последнему имени движка:
         начало берётся от буквы диска (``D:``) — так в путь не попадают ни
         аргументы, ни обёртка. ``None`` — разобрать не удалось.
         """
@@ -327,8 +331,15 @@ class ZapretLocator:
         if not text:
             return None
 
-        exe_name = WINWS_EXE.name  # ``winws.exe``
-        index = text.lower().rfind(exe_name.lower())
+        # ``winws.exe`` не является подстрокой ``winws2.exe``, поэтому ищем
+        # оба имени и берём то, что встретилось позже (это и есть запускаемый
+        # файл, а не упоминание в аргументах).
+        exe_name = ""
+        index = -1
+        for candidate in WINWS_ENGINES:
+            position = text.lower().rfind(candidate.name.lower())
+            if position > index:
+                index, exe_name = position, candidate.name
         if index == -1:
             return None
 
@@ -445,7 +456,8 @@ class ZapretLocator:
         if found["service"]:
             parts.append(SERVICE_BAT)
         if found["winws"]:
-            parts.append(str(WINWS_EXE))
+            engines = [str(exe) for exe in WINWS_ENGINES if (Path(path) / exe).is_file()]
+            parts.append(", ".join(engines) if engines else str(WINWS_EXE))
         if found["strategy"]:
             parts.append(STRATEGY_GLOB)
         if not parts:

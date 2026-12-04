@@ -412,12 +412,162 @@ def reassemble_args(tokens: Sequence[str], zapret_path: Path) -> str:
     return args.strip()
 
 
-def build_winws_args(strategy_path: Path, zapret_path: Path = ZAPRET_PATH) -> str:
-    """Извлекает строку аргументов winws.exe из .bat-файла стратегии.
+def strategy_engine(strategy_path: Path) -> str:
+    """Определяет движок стратегии по её тексту: ``"winws2"`` или ``"winws"``.
+
+    В одной папке могут лежать стратегии и от 1.x (``winws.exe``), и от 2.0
+    (``winws2.exe``). Смотреть только на наличие exe в ``bin`` нельзя: после
+    обновления 2.0 старые .bat-файлы остаются, и запуск их через winws2 даст
+    ошибку неизвестных аргументов.
+    """
+    try:
+        text = strategy_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        log.warning("Не удалось прочитать стратегию %s: %s", strategy_path, exc)
+        return "winws"
+    return "winws2" if "winws2.exe" in text.lower() else "winws"
+
+
+def engine_exe(zapret_path: Path, engine: str) -> Path:
+    """Путь к исполняемому файлу движка: ``bin\\winws2.exe`` или ``bin\\winws.exe``."""
+    name = "winws2.exe" if engine == "winws2" else "winws.exe"
+    return Path(zapret_path) / "bin" / name
+
+
+#: Режимы YouTube WS из service.bat 2.0: ``mode`` -> (действия, доп. blobs).
+_YOUTUBE_WS_MODES: dict[str, tuple[str, str]] = {
+    "ws-fake": (
+        "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 "
+        "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+        "--blob=gz:0x00000000",
+    ),
+    "ws-disorder": ("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", ""),
+    "ws-disorder2": (
+        "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+        "",
+    ),
+}
+
+_YOUTUBE_WS_MODE_RE = re.compile(
+    r"^\s*mode\s*=\s*([a-z][a-z0-9-]*)\s*$", re.IGNORECASE | re.MULTILINE
+)
+
+
+def youtube_ws_variables(zapret_path: Path) -> dict[str, str]:
+    """Повторяет :youtube_ws_status из service.bat 2.0.
+
+    Файл ``utils\\youtube_ws.enabled`` содержит строку ``mode=...``. Если файла
+    нет, service.bat 2.0 включает ``ws-disorder`` — повторяем это. Пустые
+    значения означают, что профиль YouTube WS не добавляется (режим disabled).
+    """
+    disabled = {"YoutubeWSOptions": "", "YoutubeWSProfile": ""}
+    flag = Path(zapret_path) / "utils" / "youtube_ws.enabled"
+    mode = "ws-disorder"  # поведение service.bat при отсутствии файла
+    try:
+        if flag.is_file():
+            match = _YOUTUBE_WS_MODE_RE.search(
+                flag.read_text(encoding="utf-8", errors="replace")
+            )
+            if match:
+                mode = match.group(1).strip().lower()
+    except OSError as exc:
+        log.warning("Не удалось прочитать %s: %s", flag, exc)
+        return dict(disabled)
+
+    if mode not in _YOUTUBE_WS_MODES:
+        log.debug("YouTube WS: режим %r неизвестен — профиль не добавляю", mode)
+        return dict(disabled)
+
+    actions, extra = _YOUTUBE_WS_MODES[mode]
+    # Пути относительные: служба запускает winws2 с --chdir, рабочая папка — bin.
+    options = (
+        "--wf-tcp-empty=1 --ipcache-hostname=1 "
+        '--lua-init=@"..\\lua\\wssize-compensate.lua" '
+        '--lua-init=@"..\\lua\\wssize-retry.lua"'
+    )
+    if extra:
+        options += " " + extra
+    profile = (
+        "--name=GooglevideoWS --filter-tcp=443 "
+        "--hostlist-domains=googlevideo.com --payload=all --in-range=-s1 "
+        "--lua-desync=wssize_first_retry --lua-desync=wssize_compensate "
+        "--in-range=x --lua-desync=wssize:wsize=1:scale=1 "
+        "--payload=tls_client_hello "
+        f"{actions} --new"
+    )
+    return {"YoutubeWSOptions": options, "YoutubeWSProfile": profile}
+
+
+def build_winws2_args(strategy_path: Path, zapret_path: Path = ZAPRET_PATH) -> str:
+    """Аргументы ``winws2.exe`` из .bat-стратегии zapret 2.0.
+
+    Повторяет разбор из ``service.bat`` 2.0: берётся хвост строки запуска
+    после ``winws2.exe`` и все строки-продолжения (заканчиваются ``^``),
+    переменные подставляются, строки склеиваются через пробел. ``%BIN%``,
+    ``%LISTS%`` и ``%LUA%`` заменяются на пути **относительно bin**, потому
+    что служба запускает winws2 с ``--chdir`` (рабочая папка = ``bin``).
 
     :raises OSError: если файл стратегии недоступен.
-    :raises ValueError: если в файле нет вызова winws.exe.
+    :raises ValueError: если в файле нет вызова winws2.exe.
     """
+    text = strategy_path.read_text(encoding="utf-8", errors="replace")
+
+    variables: dict[str, str] = {
+        "~dp0": str(zapret_path).rstrip("\\") + "\\",
+        "~n0": strategy_path.stem,
+        "~f0": str(strategy_path),
+        "bin": ".\\",
+        "lists": "..\\lists\\",
+        "lua": "..\\lua\\",
+    }
+    for source in (game_filter_variables(zapret_path), youtube_ws_variables(zapret_path)):
+        variables.update({key.lower(): value for key, value in source.items()})
+
+    parts: list[str] = []
+    captured = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not captured:
+            match = re.search(r"winws2\.exe\"?\s*(.*)$", line, re.IGNORECASE)
+            if not match:
+                continue
+            captured = True
+            line = match.group(1).strip()
+        if not line:
+            # `for /f` в service.bat пропускает пустые строки — команда
+            # продолжается следующей непустой, а не обрывается.
+            continue
+        continues = line.endswith("^")
+        if continues:
+            line = line[:-1].rstrip()
+        parts.append(expand_batch_variables(line, variables))
+        if not continues:
+            break
+
+    args = " ".join(part for part in parts if part.strip())
+    if not args:
+        raise ValueError(
+            f"В файле стратегии не найдены аргументы winws2.exe: {strategy_path.name}"
+        )
+    if not re.search(r"(?:^|\s)--chdir(?:\s|$)", args):
+        args = "--chdir " + args
+    log.debug("Аргументы winws2.exe из %s: %s", strategy_path.name, args[:400])
+    return args
+
+
+def build_winws_args(strategy_path: Path, zapret_path: Path = ZAPRET_PATH) -> str:
+    """Извлекает строку аргументов движка из .bat-файла стратегии.
+
+    Выбор разбора — по самому файлу: стратегии zapret 2.0 запускают
+    ``winws2.exe`` и разбираются как в service.bat 2.0, старые — прежним
+    способом (``winws.exe``).
+
+    :raises OSError: если файл стратегии недоступен.
+    :raises ValueError: если в файле нет вызова движка.
+    """
+    if strategy_engine(strategy_path) == "winws2":
+        return build_winws2_args(strategy_path, zapret_path)
+
     text = strategy_path.read_text(encoding="utf-8", errors="replace")
 
     variables = {
@@ -585,7 +735,7 @@ class ServiceManager:
         manual = [(pid, parent) for pid, parent in processes if parent != "services.exe"]
         if service_owned:
             # Обход поднят самой службой, просто SCM не успел отрапортовать.
-            return True, "Служба запущена (процесс winws.exe работает)."
+            return True, "Служба запущена (процесс движка работает)."
         if manual:
             # winws уже работает вне службы — типично, если батник запускали
             # вручную. Второй экземпляр с тем же фильтром winws не поднимает
@@ -593,10 +743,10 @@ class ServiceManager:
             # поэтому служба сразу останавливается.
             pids = ", ".join(str(pid) for pid, _parent in manual)
             return False, (
-                f"Служба не запустилась: уже работает процесс winws.exe (PID {pids}), "
+                f"Служба не запустилась: уже работает процесс winws2.exe/winws.exe (PID {pids}), "
                 "запущенный вне службы — обычно это ручной запуск батника.\n\n"
                 "Второй экземпляр winws с тем же фильтром не поднимается.\n"
-                "Закройте найденный процесс winws.exe и повторите запуск."
+                "Закройте найденный процесс winws2.exe/winws.exe и повторите запуск."
             )
         if current.state is ServiceState.STOPPED:
             return False, self._stopped_message()
@@ -614,19 +764,19 @@ class ServiceManager:
         без этого пользователю остаётся только гадать.
         """
         head = (
-            "Служба запустилась и сразу остановилась — процесс winws.exe завершился.\n\n"
+            "Служба запустилась и сразу остановилась — процесс движка завершился.\n\n"
             "Что проверить:\n"
             "• журнал в разделе «Логи»;\n"
             "• не заняты ли порты другим VPN, прокси или вторым экземпляром запрета;\n"
-            "• что папка запрета полная: есть bin\\winws.exe и папка lists."
+            "• что папка запрета полная: есть bin\\winws2.exe (или winws.exe) и папка lists."
         )
         probe = self._probe_winws()
         if not probe:
             return head
         return f"{head}\n\nwinws сообщает:\n{probe}"
 
-    def service_arguments(self) -> list[str]:
-        """Аргументы winws из конфигурации службы (``ImagePath`` в реестре).
+    def _image_path_text(self) -> str:
+        """Значение ``ImagePath`` службы (полная команда запуска) или ``""``.
 
         Реестр читается напрямую: ``sc qc`` печатает ключи по-разному в
         зависимости от языка Windows, а имя значения ``ImagePath`` одинаково
@@ -640,31 +790,57 @@ class ServiceManager:
                 image, _kind = winreg.QueryValueEx(key, "ImagePath")
         except (OSError, ImportError):
             log.debug("Не удалось прочитать ImagePath службы", exc_info=True)
-            return []
+            return ""
+        return str(image or "").strip()
 
-        text = str(image or "").strip()
+    def _image_path_tokens(self) -> list[str]:
+        """ImagePath, разбитый на токены (первый — сам exe)."""
+        text = self._image_path_text()
         if not text:
             return []
-
-        # Первый токен — путь к exe (в кавычках, если содержит пробелы).
         import shlex
 
         try:
             tokens = shlex.split(text, posix=False)
         except ValueError:
             return []
-        tokens = [token.strip('"') for token in tokens]
-        return tokens[1:]
+        return [token.strip('"') for token in tokens]
+
+    def service_exe(self) -> Path | None:
+        """Путь к движку, с которым установлена служба.
+
+        После обновления запрета на 2.0 служба запускает ``winws2.exe``;
+        диагностике нужен именно он, а не жёстко прописанный ``winws.exe``.
+        """
+        tokens = self._image_path_tokens()
+        if not tokens:
+            return None
+        return Path(tokens[0])
+
+    def service_arguments(self) -> list[str]:
+        """Аргументы движка из конфигурации службы (``ImagePath`` в реестре)."""
+        return self._image_path_tokens()[1:]
 
     def _probe_winws(self, timeout: float = PROBE_TIMEOUT_SEC) -> str:
-        """Запускает ``winws.exe`` с аргументами службы и возвращает его вывод.
+        """Запускает движок с аргументами службы и возвращает его вывод.
+
+        Запускается тот же exe, что прописан в ImagePath (``winws2.exe`` в
+        сборках 2.0), иначе диагностика падения была бы бессмысленной.
 
         Процесс убивается принудительно: даже если он поднимется, оставлять
         второй экземпляр нельзя — он начнёт перехватывать трафик в обход
         службы. Пустая строка — вывода нет или проверить не удалось.
         """
-        winws = self.zapret_path / "bin" / "winws.exe"
-        if not winws.is_file():
+        winws = self.service_exe()
+        if winws is None or not winws.is_file():
+            # Служба не установлена или ImagePath не читается — берём движок
+            # из папки запрета, предпочитая новый.
+            for name in ("winws2.exe", "winws.exe"):
+                candidate = self.zapret_path / "bin" / name
+                if candidate.is_file():
+                    winws = candidate
+                    break
+        if winws is None or not winws.is_file():
             return ""
         args = self.service_arguments()
         if not args:
@@ -809,10 +985,11 @@ class ServiceManager:
             self.stop()
 
     def _kill_winws(self) -> None:
-        """Гасит оставшийся процесс winws.exe (как это делает service.bat)."""
-        code, output = self._run(["taskkill.exe", "/IM", "winws.exe", "/F"])
-        if code == 0:
-            log.info("Процесс winws.exe остановлен принудительно.")
+        """Гасит оставшиеся процессы движка (как это делает service.bat 2.0)."""
+        for name in ("winws2.exe", "winws.exe"):
+            code, output = self._run(["taskkill.exe", "/IM", name, "/F"])
+            if code == 0:
+                log.info("Процесс %s остановлен принудительно.", name)
 
     def remove(self) -> tuple[bool, str]:
         """Останавливает и удаляет службу zapret."""
@@ -860,14 +1037,17 @@ class ServiceManager:
             return False, (
                 f"Папка запрета не найдена или не похожа на запрет:\n{self.zapret_path}\n\n"
                 "Укажите папку в разделе «Настройки» "
-                f"(нужен файл {SERVICE_BAT_NAME} или bin\\winws.exe)."
+                f"(нужен файл {SERVICE_BAT_NAME} или bin\\winws.exe / winws2.exe)."
             )
 
-        winws = self.zapret_path / "bin" / "winws.exe"
+        engine = strategy_engine(strategy_path)
+        winws = engine_exe(self.zapret_path, engine)
         if not winws.is_file():
+            name = winws.name
             return False, (
-                f"Не найден winws.exe:\n{winws}\n\n"
-                "Проверьте путь к папке запрета в разделе «Настройки»."
+                f"Не найден {name}:\n{winws}\n\n"
+                "Проверьте путь к папке запрета в разделе «Настройки» и что "
+                "сборка распакована полностью."
             )
 
         try:
@@ -886,6 +1066,15 @@ class ServiceManager:
         self._kill_winws()
 
         # 2. Создаём службу с аргументами стратегии.
+        # service.bat 2.0 перед созданием включает TCP timestamps — без них
+        # winws2 не может опираться на TCP-опции при обходе DPI.
+        if engine == "winws2":
+            code, output = self._run(
+                ["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"]
+            )
+            if code != 0:
+                log.debug("Не удалось включить TCP timestamps: %s", output)
+
         bin_path = f'"{winws}" {args}'
         code, output = self._sc(
             "create",

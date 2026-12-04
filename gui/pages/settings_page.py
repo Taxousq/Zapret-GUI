@@ -40,7 +40,7 @@ log = logging.getLogger(__name__)
 #: Текст ошибки для папки, не похожей на запрет.
 INVALID_DIR_TEXT = (
     "Эта папка не похожа на запрет.\n"
-    "Убедитесь, что там есть service.bat или bin\\winws.exe."
+    "Убедитесь, что там есть service.bat или bin\\winws.exe (winws2.exe для 2.0)."
 )
 
 
@@ -113,7 +113,7 @@ class SettingsPage(Page):
         self.change_button.clicked.connect(self.on_change_folder)
         self.check_button = self.make_button(
             "Проверить папку",
-            tooltip="Проверить, что в папке есть service.bat или bin\\winws.exe",
+            tooltip="Проверить, что в папке есть service.bat или bin\\winws.exe (winws2.exe для 2.0)",
         )
         self.check_button.clicked.connect(self.on_check_folder)
         self.redownload_button = self.make_button(

@@ -22,7 +22,7 @@ from string import Template
 #  Общие сведения о приложении
 # ---------------------------------------------------------------------------
 APP_NAME = "Zapret GUI"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 APP_TITLE = "Zapret GUI — управление обходом блокировок"
 #: Автор сборки — подписывается в статус-баре («by Taxo»).
 APP_AUTHOR = "Taxo"
@@ -127,7 +127,10 @@ FALLBACK_ZAPRET_PATHS: tuple[Path, ...] = _fallback_zapret_paths()
 
 
 def looks_like_zapret(path: Path) -> bool:
-    """Похожа ли папка на установленный запрет (есть bin\\winws.exe).
+    """Похожа ли папка на установленный запрет (есть ``bin\\winws.exe`` или ``winws2.exe``).
+
+    Zapret 2.0 запускает ``winws2.exe``; ``winws.exe`` остаётся в сборках 1.x,
+    а в обновлённых папках может лежать рядом — поэтому годятся оба движка.
 
     Временные папки запретом не считаются: в onefile-сборке PyInstaller такие
     пути (``%TEMP%\\zapret``) появляются сами собой, хотя запрета там нет.
@@ -137,7 +140,9 @@ def looks_like_zapret(path: Path) -> bool:
     if portable.is_temp_path(path):
         return False
     try:
-        return path.is_dir() and (path / "bin" / "winws.exe").is_file()
+        return path.is_dir() and any(
+            (path / "bin" / name).is_file() for name in ("winws2.exe", "winws.exe")
+        )
     except OSError:
         return False
 
@@ -166,6 +171,8 @@ BIN_DIR = ZAPRET_PATH / "bin"
 LISTS_DIR = ZAPRET_PATH / "lists"
 UTILS_DIR = ZAPRET_PATH / "utils"
 WINWS_EXE = BIN_DIR / "winws.exe"
+#: Движок zapret 2.0. Стратегии новых сборок запускают именно его.
+WINWS2_EXE = BIN_DIR / "winws2.exe"
 SERVICE_BAT = ZAPRET_PATH / "service.bat"
 GAME_FILTER_FLAG = UTILS_DIR / "game_filter.enabled"
 
